@@ -1,0 +1,317 @@
+name: CALCU v23 - C++20 CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: calcu-v23-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, test and smoke test / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Locate CALCU project root (working tree or committed ZIP)
+        id: locate
+        shell: python
+        run: |
+          import os
+          import re
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
+          excluded = {'.git', '.venv', '.tox', '.mypy_cache', '.pytest_cache',
+                      'node_modules', 'build', 'dist', 'target', 'CMakeFiles',
+                      '.calcu-ci-source'}
+          required_files = (
+              'CMakeLists.txt', 'scripts/validate_config.py', 'src/main.cpp',
+              'tests/core_tests.cpp', 'include/ArenaAllocator.hpp',
+              'include/ExpressionCache.hpp', 'include/SIMDEngine.hpp',
+              'config/settings.yaml', 'config/menu.yaml', 'config/themes.yaml',
+              'calcu-settings-v23-complete.yaml',
+              'CALCU-v23-Production-Polished.yaml',
+          )
+
+          def is_project_root(path: Path) -> bool:
+              if not all((path / item).is_file() for item in required_files):
+                  return False
+              cmake = (path / 'CMakeLists.txt').read_text(encoding='utf-8')
+              return all((
+                  re.search(r'(?m)^\s*project\s*\(\s*CALCU_Digital_Calculator\b', cmake),
+                  re.search(r'(?is)\badd_executable\s*\(\s*calcu_app\b', cmake),
+                  re.search(r'(?is)\badd_executable\s*\(\s*calcu_core_tests\b', cmake),
+              ))
+
+          def find_roots(start: Path):
+              found = []
+              for current, dirs, _ in os.walk(start, topdown=True, followlinks=False):
+                  current_path = Path(current)
+                  dirs[:] = [d for d in dirs if d not in excluded
+                             and not d.startswith('build-')
+                             and not (current_path / d).is_symlink()]
+                  if not (current_path / 'CMakeLists.txt').is_file():
+                      continue
+                  candidate = current_path.resolve(strict=True)
+                  if candidate.is_relative_to(workspace) and is_project_root(candidate):
+                      found.append(candidate)
+              return found
+
+          matches = find_roots(workspace)
+          extracted_archives = []
+          if not matches:
+              archive_paths = sorted(
+                  p for p in workspace.rglob('*.zip')
+                  if not any(part in excluded for part in p.relative_to(workspace).parts)
+                  and p.is_file() and not p.is_symlink()
+              )
+              extraction_base = workspace / '.calcu-ci-source'
+              extraction_base.mkdir(exist_ok=True)
+              for index, archive in enumerate(archive_paths):
+                  destination = extraction_base / f'archive-{index:03d}'
+                  destination.mkdir(parents=True, exist_ok=True)
+                  try:
+                      with zipfile.ZipFile(archive) as bundle:
+                          infos = bundle.infolist()
+                          if len(infos) > 10000 or sum(i.file_size for i in infos) > 250 * 1024 * 1024:
+                              raise ValueError('archive exceeds safe extraction limits')
+                          for info in infos:
+                              member = PurePosixPath(info.filename)
+                              if member.is_absolute() or '..' in member.parts:
+                                  raise ValueError(f'unsafe archive path: {info.filename}')
+                              mode = info.external_attr >> 16
+                              if stat.S_ISLNK(mode):
+                                  raise ValueError(f'symlink entry is not allowed: {info.filename}')
+                          bundle.extractall(destination)
+                      extracted_archives.append(archive.relative_to(workspace).as_posix())
+                  except (zipfile.BadZipFile, OSError, ValueError) as error:
+                      raise SystemExit(f'Cannot safely inspect source archive {archive}: {error}')
+              matches = find_roots(extraction_base)
+
+          if len(matches) != 1:
+              rendered = [p.relative_to(workspace).as_posix() for p in matches]
+              archives = extracted_archives or ['none found']
+              raise SystemExit(
+                  'Expected exactly one complete CALCU v23 project root. '
+                  f'Found {len(matches)} candidate(s): {rendered}. '
+                  f'Inspected source ZIP archive(s): {archives}. '
+                  'Commit the extracted complete project folder OR one complete CALCU v23 ZIP. '
+                  'A valid root must contain CMakeLists.txt, source, headers, tests, config, '
+                  'and scripts/validate_config.py. requirements-dev.txt is optional; '
+                  'when present it is installed from the detected root.'
+              )
+
+          relative = matches[0].relative_to(workspace).as_posix()
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8', newline='\n') as output:
+              output.write(f'project_dir={relative}\n')
+          print(f'Verified CALCU v23 project root: {relative}')
+          if extracted_archives:
+              print('Project source was safely extracted from: ' + ', '.join(extracted_archives))
+
+      - name: Install validation dependencies when manifest exists
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: >-
+          python -c "import pathlib,subprocess,sys; p=pathlib.Path('requirements-dev.txt'); subprocess.check_call([sys.executable,'-m','pip','install','--disable-pip-version-check','-r',str(p)]) if p.is_file() else print('No requirements-dev.txt; no Python packages to install.')"
+
+      - name: Validate configuration and workflow
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_config.py
+
+      - name: Show toolchain versions
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          cmake --version
+          python --version
+
+      - name: Configure Release build
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON
+          -DCALCU_WARNINGS_AS_ERRORS=ON
+
+      - name: Build Release targets
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: cmake --build build --config Release --parallel
+
+      - name: Run functional and concurrency tests
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: ctest --test-dir build --build-config Release --output-on-failure --no-tests=error
+
+      - name: Smoke test (Linux/macOS)
+        if: runner.os != 'Windows'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: ./build/calcu_app
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: pwsh
+        run: .\build\Release\calcu_app.exe
+
+  sanitizers:
+    name: AddressSanitizer and UndefinedBehaviorSanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Locate CALCU project root (working tree or committed ZIP)
+        id: locate
+        shell: python
+        run: |
+          import os
+          import re
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
+          excluded = {'.git', '.venv', '.tox', '.mypy_cache', '.pytest_cache',
+                      'node_modules', 'build', 'dist', 'target', 'CMakeFiles',
+                      '.calcu-ci-source'}
+          required_files = (
+              'CMakeLists.txt', 'scripts/validate_config.py', 'src/main.cpp',
+              'tests/core_tests.cpp', 'include/ArenaAllocator.hpp',
+              'include/ExpressionCache.hpp', 'include/SIMDEngine.hpp',
+              'config/settings.yaml', 'config/menu.yaml', 'config/themes.yaml',
+              'calcu-settings-v23-complete.yaml',
+              'CALCU-v23-Production-Polished.yaml',
+          )
+
+          def is_project_root(path: Path) -> bool:
+              if not all((path / item).is_file() for item in required_files):
+                  return False
+              cmake = (path / 'CMakeLists.txt').read_text(encoding='utf-8')
+              return all((
+                  re.search(r'(?m)^\s*project\s*\(\s*CALCU_Digital_Calculator\b', cmake),
+                  re.search(r'(?is)\badd_executable\s*\(\s*calcu_app\b', cmake),
+                  re.search(r'(?is)\badd_executable\s*\(\s*calcu_core_tests\b', cmake),
+              ))
+
+          def find_roots(start: Path):
+              found = []
+              for current, dirs, _ in os.walk(start, topdown=True, followlinks=False):
+                  current_path = Path(current)
+                  dirs[:] = [d for d in dirs if d not in excluded
+                             and not d.startswith('build-')
+                             and not (current_path / d).is_symlink()]
+                  if not (current_path / 'CMakeLists.txt').is_file():
+                      continue
+                  candidate = current_path.resolve(strict=True)
+                  if candidate.is_relative_to(workspace) and is_project_root(candidate):
+                      found.append(candidate)
+              return found
+
+          matches = find_roots(workspace)
+          extracted_archives = []
+          if not matches:
+              archive_paths = sorted(
+                  p for p in workspace.rglob('*.zip')
+                  if not any(part in excluded for part in p.relative_to(workspace).parts)
+                  and p.is_file() and not p.is_symlink()
+              )
+              extraction_base = workspace / '.calcu-ci-source'
+              extraction_base.mkdir(exist_ok=True)
+              for index, archive in enumerate(archive_paths):
+                  destination = extraction_base / f'archive-{index:03d}'
+                  destination.mkdir(parents=True, exist_ok=True)
+                  try:
+                      with zipfile.ZipFile(archive) as bundle:
+                          infos = bundle.infolist()
+                          if len(infos) > 10000 or sum(i.file_size for i in infos) > 250 * 1024 * 1024:
+                              raise ValueError('archive exceeds safe extraction limits')
+                          for info in infos:
+                              member = PurePosixPath(info.filename)
+                              if member.is_absolute() or '..' in member.parts:
+                                  raise ValueError(f'unsafe archive path: {info.filename}')
+                              mode = info.external_attr >> 16
+                              if stat.S_ISLNK(mode):
+                                  raise ValueError(f'symlink entry is not allowed: {info.filename}')
+                          bundle.extractall(destination)
+                      extracted_archives.append(archive.relative_to(workspace).as_posix())
+                  except (zipfile.BadZipFile, OSError, ValueError) as error:
+                      raise SystemExit(f'Cannot safely inspect source archive {archive}: {error}')
+              matches = find_roots(extraction_base)
+
+          if len(matches) != 1:
+              rendered = [p.relative_to(workspace).as_posix() for p in matches]
+              archives = extracted_archives or ['none found']
+              raise SystemExit(
+                  'Expected exactly one complete CALCU v23 project root. '
+                  f'Found {len(matches)} candidate(s): {rendered}. '
+                  f'Inspected source ZIP archive(s): {archives}. '
+                  'Commit the extracted complete project folder OR one complete CALCU v23 ZIP. '
+                  'A valid root must contain CMakeLists.txt, source, headers, tests, config, '
+                  'and scripts/validate_config.py. requirements-dev.txt is optional; '
+                  'when present it is installed from the detected root.'
+              )
+
+          relative = matches[0].relative_to(workspace).as_posix()
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8', newline='\n') as output:
+              output.write(f'project_dir={relative}\n')
+          print(f'Verified CALCU v23 project root: {relative}')
+          if extracted_archives:
+              print('Project source was safely extracted from: ' + ', '.join(extracted_archives))
+
+      - name: Install validation dependencies when manifest exists
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: >-
+          python -c "import pathlib,subprocess,sys; p=pathlib.Path('requirements-dev.txt'); subprocess.check_call([sys.executable,'-m','pip','install','--disable-pip-version-check','-r',str(p)]) if p.is_file() else print('No requirements-dev.txt; no Python packages to install.')"
+
+      - name: Validate configuration and workflow
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_config.py
+
+      - name: Configure Debug sanitizer build
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: >-
+          cmake -S . -B build-sanitizers
+          -DCMAKE_BUILD_TYPE=Debug
+          -DBUILD_TESTING=ON
+          -DCALCU_ENABLE_SANITIZERS=ON
+          -DCALCU_WARNINGS_AS_ERRORS=ON
+
+      - name: Build sanitizer targets
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: cmake --build build-sanitizers --parallel
+
+      - name: Run ASan/UBSan tests
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-sanitizers --output-on-failure --no-tests=error
